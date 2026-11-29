@@ -162,6 +162,25 @@ Panel {
     return fenced(readerSeconds, ["/usr/bin/lua", pluginDir + "/read.lua", "-e", segment])
   }
 
+  // The shell process bounds what it holds of any child's output itself. A
+  // collector that waits for the end buffers a whole stream before anything
+  // can look at its size, so every stream is read in chunks through take(),
+  // and a child that prints past outputLimit characters is stopped the way
+  // stopReaders() stops one and its output dropped, never kept in part. The
+  // limit is read.lua's own MAX_OUTPUT, which parseHarness refuses past
+  // anyway, so a read that read.lua allows is never cut short.
+  readonly property int outputLimit: 256 * 1024
+  function take(proc, stream, chunk) {
+    if (proc.over) return
+    if (proc[stream].length + chunk.length > outputLimit) {
+      proc.over = true
+      proc[stream] = ""
+      proc.running = false
+      return
+    }
+    proc[stream] += chunk
+  }
+
   // A read that is superseded -- the file changed again, the panel reopened --
   // or that the panel does not live to see is stopped, not left to finish
   // into nowhere. Stopping a reader sends TERM to its timeout, which takes the
@@ -219,7 +238,7 @@ Panel {
 
   function startReader(which, segment, generation) {
     return readerComponent.createObject(root, {
-      which: which, generation: generation, command: readerCommand(segment), running: true
+      which: which, generation: generation, segment: segment, command: readerCommand(segment), running: true
     })
   }
 
@@ -231,9 +250,15 @@ Panel {
   // file that could not be read is exactly the state that rewrites the block
   // to nothing on the next save.
   function segmentOutput(which, text, generation) { segmentPart(which, "out", String(text || ""), generation) }
-  function segmentExit(which, code, stderrText, generation) {
+  // `refusal` is set when the panel itself refused the reader's output. It
+  // fails the read whatever the exit code says: a reader stopped for printing
+  // too much can have exited 0 before the stop reached it.
+  function segmentExit(which, code, stderrText, generation, refusal) {
     if (generation !== root.readGeneration) return
-    if (code !== 0) {
+    if (refusal) {
+      root.readFailed = true
+      root.errorText = "input.lua could not be read: " + refusal
+    } else if (code !== 0) {
       root.readFailed = true
       var detail = String(stderrText || "").trim()
       root.errorText = detail !== "" ? "input.lua could not be read: " + detail
@@ -406,20 +431,34 @@ Panel {
   // One reader, made fresh for each segment of each read. `which` and
   // `generation` travel with it and come back on both signals, so a reader from
   // a superseded or closed read is ignored, not mistaken for this one. It
-  // destroys itself once its exit is in -- stdout has already ended by then,
-  // since a process's streams close before it is reaped.
+  // reports both and destroys itself once its exit is in: Quickshell hands
+  // every chunk a stream still held to its parser before it emits exited.
+  //
+  // A chunk is decoded on its own, so a character whose bytes straddle two
+  // pipe reads arrives as two U+FFFD. Measured against Quickshell 0.3.2 with
+  // a child that writes 4095 bytes and the first byte of an "é", then the
+  // rest. Saving that would write U+FFFD into input.lua, so a U+FFFD in the
+  // output that the segment itself does not contain fails the read instead.
   Component {
     id: readerComponent
     Process {
       id: reader
       property string which: ""
       property int generation: 0
+      property string segment: ""
+      property string out: ""
+      property string err: ""
+      property bool over: false
       clearEnvironment: true
       environment: root.processEnvironment
-      stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.segmentOutput(reader.which, text, reader.generation) }
-      stderr: StdioCollector { id: readerErr; waitForEnd: true }
+      stdout: SplitParser { splitMarker: ""; onRead: function (chunk) { root.take(reader, "out", chunk) } }
+      stderr: SplitParser { splitMarker: ""; onRead: function (chunk) { root.take(reader, "err", chunk) } }
       onExited: function (code) {
-        root.segmentExit(reader.which, code, readerErr.text, reader.generation)
+        var refusal = reader.over ? "it produced more output than the panel will hold"
+          : reader.out.indexOf("\uFFFD") !== -1 && reader.segment.indexOf("\uFFFD") === -1
+            ? "a character was split in transit, reopen the panel to read it again" : ""
+        root.segmentOutput(reader.which, reader.out, reader.generation)
+        root.segmentExit(reader.which, code, reader.err, reader.generation, refusal)
         reader.destroy()
       }
     }
@@ -430,14 +469,17 @@ Panel {
   // message, which names the line and says what it choked on.
   Process {
     id: checkProc
+    property string err: ""
+    property bool over: false
     clearEnvironment: true
     environment: root.processEnvironment
-    stderr: StdioCollector { waitForEnd: true }
+    onStarted: { err = ""; over = false }
+    stderr: SplitParser { splitMarker: ""; onRead: function (chunk) { root.take(checkProc, "err", chunk) } }
     onExited: function (code) {
-      if (code === 0) { root.writeChecked(); return }
+      if (code === 0 && !checkProc.over) { root.writeChecked(); return }
       root.pendingBody = ""
       root.statusText = ""
-      var detail = String(checkProc.stderr.text || "").trim()
+      var detail = checkProc.over ? "the check printed more than the panel will hold" : String(checkProc.err || "").trim()
       root.errorText = "Not saved — that would not compile: "
         + (detail !== "" ? detail : code === 124 ? "the check took more than " + readerSeconds + " s" : "the block is not valid Lua")
     }
@@ -454,17 +496,18 @@ Panel {
   // Hyprland is the last word on whether the file it just read is good.
   Process {
     id: errorsProc
+    property string out: ""
+    property bool over: false
     clearEnvironment: true
     environment: root.processEnvironment
     command: ["/usr/bin/timeout", "-k", "1", "10", "/usr/bin/hyprctl", "configerrors"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var out = String(text || "").trim()
-        root.errorText = (out === "" || out === "no errors") ? "" : out
-        if (root.errorText === "") { root.statusText = "Saved"; statusClear.restart() }
-        else root.statusText = ""
-      }
+    onStarted: { out = ""; over = false }
+    stdout: SplitParser { splitMarker: ""; onRead: function (chunk) { root.take(errorsProc, "out", chunk) } }
+    onExited: {
+      var out = errorsProc.over ? "hyprctl configerrors printed more than the panel will hold" : String(errorsProc.out || "").trim()
+      root.errorText = (out === "" || out === "no errors") ? "" : out
+      if (root.errorText === "") { root.statusText = "Saved"; statusClear.restart() }
+      else root.statusText = ""
     }
   }
 
