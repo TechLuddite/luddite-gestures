@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Schema.js" as Schema
 import "LuaGestures.js" as Lua
@@ -77,9 +78,9 @@ Panel {
   property bool readFailed: false
 
   // The bar's colours and font, as every popup under the bar uses them.
-  readonly property color foreground: bar ? bar.foreground : Color.popups.text
-  readonly property color accent: Color.accent
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.popups.text
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   readonly property bool dirty:
